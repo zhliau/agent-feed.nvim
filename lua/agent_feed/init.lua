@@ -176,8 +176,10 @@ local function scan()
     return sessions, subagents
 end
 
--- ai-title records are appended every few turns, so the tail almost always has the latest one.
--- Transcripts without one are headless runs (scheduled jobs, `claude -p`), not chats worth resuming.
+-- ai-title records are appended every few turns, so the tail almost always has the latest one. Claude Code
+-- repeats the first title rather than retitling, so a long chat that changed topic keeps its opening title;
+-- the last-prompt record shows where it ended. Transcripts without a title are headless runs (scheduled jobs,
+-- `claude -p`), not chats worth resuming.
 local transcript_info = {}
 
 local function closed_details(path, mtime)
@@ -192,8 +194,13 @@ local function closed_details(path, mtime)
             local rec = decode(lines[i])
             info.title = rec and rec.aiTitle
         end
+        if not info.last_prompt and lines[i]:find('"type":"last-prompt"', 1, true) then
+            local rec = decode(lines[i])
+            local first = rec and type(rec.lastPrompt) == "string" and rec.lastPrompt:match("^%s*([^\n]+)")
+            info.last_prompt = first and vim.trim(first) or false
+        end
         info.cwd = info.cwd or lines[i]:match('"cwd":"([^"]*)"')
-        if info.title and info.cwd then
+        if info.title and info.cwd and info.last_prompt ~= nil then
             break
         end
     end
@@ -255,7 +262,7 @@ local function refresh_closed(force)
         if id and not live[id] and not resumed[id] and now - mtime < CLOSED_SECS then
             local info = closed_details(path, mtime)
             if info.title then
-                table.insert(closed, { sessionId = id, path = path, cwd = info.cwd, title = info.title, mtime = mtime })
+                table.insert(closed, { sessionId = id, path = path, cwd = info.cwd, title = info.title, last_prompt = info.last_prompt or nil, mtime = mtime })
             end
         end
     end
@@ -386,6 +393,17 @@ local function row_key(m)
     return (m.session and "s:" .. m.session.sessionId) or (m.agent and "a:" .. m.agent.id) or (m.closed and "c:" .. m.closed.sessionId)
 end
 
+local CLOSED_LABEL_WIDTH = 60
+
+-- The title is capped so the last prompt always gets some room.
+local function closed_label(c, width)
+    if not c.last_prompt then
+        return fit(c.title, width), ""
+    end
+    local name = fit(c.title, math.floor(width / 2))
+    return name, fit(" · " .. c.last_prompt, width - vim.fn.strdisplaywidth(name))
+end
+
 local function render()
     if not (panel.buf and vim.api.nvim_buf_is_valid(panel.buf)) then
         return
@@ -466,13 +484,16 @@ local function render()
         add({ { "  (none in the last 6h)", "AgentFeedDim" } })
     end
     for _, c in ipairs(state.closed) do
+        local name, prompt = closed_label(c, CLOSED_LABEL_WIDTH)
         add({
             { "  " },
             { ICON.closed, "AgentFeedIdle" },
             { " " },
             { ("%4s"):format(ago(c.mtime)), "AgentFeedDim" },
             { "  " },
-            { pad(fit(c.title, 44), 44), "AgentFeedDesc" },
+            { name, "AgentFeedDesc" },
+            { prompt, "AgentFeedDim" },
+            { string.rep(" ", CLOSED_LABEL_WIDTH - vim.fn.strdisplaywidth(name .. prompt)) },
             { " " },
             { pad(hydra.by_upstream[c.sessionId] and "hydra" or "", 5), "AgentFeedDim" },
             { " " },
@@ -1221,7 +1242,8 @@ function M.resume_picker()
         vim.ui.select(items, {
             prompt = "Resume session",
             format_item = function(it)
-                return ("%-5s %-46s %-5s %s"):format(it.when, fit(it.title, 46), it.tag, vim.fn.fnamemodify(it.cwd or "", ":~"))
+                local text = it.closed and table.concat({ closed_label(it.closed, 60) }) or fit(it.title, 60)
+                return ("%-5s %s %-5s %s"):format(it.when, pad(text, 60), it.tag, vim.fn.fnamemodify(it.cwd or "", ":~"))
             end,
         }, function(it)
             if not it then
