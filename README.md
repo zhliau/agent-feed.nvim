@@ -93,7 +93,7 @@ require("agent_feed").setup({
 | --- | --- |
 | `<CR>` | Jump to the session (a subagent jumps to its parent); open a closed or unattached one in a chat here |
 | `t` | Open a closed or hydra session in a new tmux window |
-| `x` | Kill a hydra session (it stays resumable) |
+| `x` | Kill a hydra session (it stays resumable; an attached chat stays open with a "Session stopped" marker) |
 | `K` | Preview recent output |
 | `r` / `R` | Mark this row / everything read |
 | `q` | Close |

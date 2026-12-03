@@ -657,6 +657,26 @@ end
 return nil
 ]]
 
+-- A killed session's chat stays open so its transcript stays readable; the marker says why it no longer answers.
+local MARK_STOPPED_SRC = [[
+local session_id, text = ...
+local ok, chat_mod = pcall(require, "codecompanion.interactions.chat")
+if not ok then
+    return nil
+end
+for _, entry in ipairs(chat_mod.buf_get_chat()) do
+    local chat = entry.chat
+    if chat.acp_connection and chat.acp_connection.session_id == session_id and vim.api.nvim_buf_is_valid(chat.bufnr) then
+        local ns = vim.api.nvim_create_namespace("agent_feed_stopped")
+        vim.api.nvim_buf_clear_namespace(chat.bufnr, ns, 0, -1)
+        local last = vim.api.nvim_buf_line_count(chat.bufnr) - 1
+        vim.api.nvim_buf_set_extmark(chat.bufnr, ns, last, 0, { virt_lines = { { { text, "DiagnosticWarn" } } } })
+        return "marked"
+    end
+end
+return nil
+]]
+
 -- opts.title is codecompanion-history's regenerated title; chat.title is only set by an explicit set_title.
 -- cc_approval_pending is maintained by track_approvals below, which sets cc_tracks_approvals. Other nvims may run
 -- an older copy, so both names stay fixed.
@@ -845,6 +865,17 @@ local function focus_chat_anywhere(session_id, nvim_pid)
 end
 
 M.focus_chat = focus_chat_anywhere
+
+local STOPPED_TEXT = "■ Session stopped. Resume it from the agent feed (Recently closed)."
+
+local function mark_stopped_anywhere(session_id)
+    if loadstring(MARK_STOPPED_SRC)(session_id, STOPPED_TEXT) then
+        return
+    end
+    for _, addr in ipairs(other_nvim_addrs()) do
+        run_in_async(addr, MARK_STOPPED_SRC, { session_id, STOPPED_TEXT }, function() end)
+    end
+end
 
 local CHAT_INFO_REFRESH_SECS = 10
 local chat_info, chat_info_at = {}, 0
@@ -1086,6 +1117,7 @@ local function hydra_kill(id, name)
                 return vim.notify("Couldn't kill " .. name .. ": " .. vim.trim(res.stderr or res.stdout or ""), vim.log.levels.ERROR, { title = "Agents" })
             end
             vim.notify("Killed " .. name .. "; it can be resumed from Recently closed", vim.log.levels.INFO, { title = "Agents" })
+            mark_stopped_anywhere(id)
             closed_at = 0
             refresh_hydra(true, poll)
         end)
