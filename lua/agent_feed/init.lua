@@ -852,8 +852,14 @@ refresh_titles = function(force, done)
     end
 end
 
+-- A chat attached through hydra reports hydra's session id, not Claude's.
+local function chat_for(s)
+    local h = hydra.by_upstream[s.sessionId]
+    return chat_info[s.sessionId] or (h and chat_info[h.sessionId])
+end
+
 title = function(s)
-    local info = chat_info[s.sessionId]
+    local info = chat_for(s)
     return (info and info.title) or s.ai_title
 end
 
@@ -865,7 +871,7 @@ end
 
 reconcile_waiting = function(sessions)
     for _, s in ipairs(sessions) do
-        local info = chat_info[s.sessionId]
+        local info = chat_for(s)
         if needs_check(s) and info and info.tracked and not info.approval then
             s.status, s.waitingFor = "busy", nil
         end
