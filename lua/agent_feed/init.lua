@@ -379,6 +379,13 @@ local function pad(text, width)
     return text .. string.rep(" ", math.max(0, width - vim.fn.strdisplaywidth(text)))
 end
 
+local function row_key(m)
+    if not m then
+        return nil
+    end
+    return (m.session and "s:" .. m.session.sessionId) or (m.agent and "a:" .. m.agent.id) or (m.closed and "c:" .. m.closed.sessionId)
+end
+
 local function render()
     if not (panel.buf and vim.api.nvim_buf_is_valid(panel.buf)) then
         return
@@ -473,10 +480,26 @@ local function render()
         }, { closed = c })
     end
 
+    -- Rows move between polls (sessions start or end, lists reorder), so the cursor follows its row's
+    -- session rather than its line number; otherwise <CR> can open whatever slid under it.
+    local win = panel.win and vim.api.nvim_win_is_valid(panel.win) and panel.win
+    local cursor = win and vim.api.nvim_win_get_cursor(win)
+    local key = cursor and row_key(panel.lines_meta[cursor[1]])
+
     panel.lines_meta = meta
     vim.bo[panel.buf].modifiable = true
     vim.api.nvim_buf_set_lines(panel.buf, 0, -1, false, lines)
     vim.bo[panel.buf].modifiable = false
+    if key then
+        for i, m in pairs(meta) do
+            if row_key(m) == key then
+                if i ~= cursor[1] then
+                    vim.api.nvim_win_set_cursor(win, { i, cursor[2] })
+                end
+                break
+            end
+        end
+    end
     vim.api.nvim_buf_clear_namespace(panel.buf, NS, 0, -1)
     for _, m in ipairs(marks) do
         local opts = m[5] and { line_hl_group = m[5], priority = 10 } or { end_col = m[3], hl_group = m[4] }
