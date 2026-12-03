@@ -1009,7 +1009,7 @@ local function jump()
         if pane then
             select_tmux_pane(pane)
         elseif s.kind == "bg" then
-            tmux_window(s.cwd, label(s), { "claude", "attach", s.sessionId })
+            tmux_window(s.cwd, label(s), { "claude", "attach", s.jobId or s.sessionId:sub(1, 8) })
         end
         return
     end
