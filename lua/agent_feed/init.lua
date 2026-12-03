@@ -421,7 +421,7 @@ local function render()
             { " " },
             { pad(s.status or "?", 7), hl },
             { " " },
-            { pad(s.entrypoint == "cli" and "tmux" or hydra.by_upstream[s.sessionId] and "hydra" or "nvim", 5), "AgentFeedDim" },
+            { pad(s.kind == "bg" and "bg" or s.entrypoint == "cli" and "tmux" or h and "hydra" or "nvim", 5), "AgentFeedDim" },
             { " " },
             { vim.fn.fnamemodify(s.cwd or "", ":~"), "AgentFeedDim" },
         }
@@ -1008,6 +1008,8 @@ local function jump()
         local pane = s.tmux and s.tmux:match("(%%%d+)$")
         if pane then
             select_tmux_pane(pane)
+        elseif s.kind == "bg" then
+            tmux_window(s.cwd, label(s), { "claude", "attach", s.sessionId })
         end
         return
     end
