@@ -78,6 +78,8 @@ require("agent_feed").setup({
     poll_ms = 2000,
     -- codecompanion adapters used to reopen a session: hydra for sessions hydra-acp knows, claude otherwise
     adapters = { claude = "claude_code", hydra = "claude_hydra" },
+    -- kill a chat's hydra session when the chat is closed (<C-c>); quitting nvim leaves it running
+    kill_hydra_on_close = true,
     -- false skips a mapping
     keymaps = { toggle = "<Leader>aa", mark_all_read = "<Leader>ar", resume = "<Leader>as" },
 })

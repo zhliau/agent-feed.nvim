@@ -1056,6 +1056,19 @@ local function open_in_tmux()
 end
 
 -- `session kill` stops the agent but keeps the record, so the session stays resumable from the closed list.
+local function hydra_kill(id, name)
+    vim.system({ "timeout", "10", "hydra-acp", "session", "kill", id }, { text = true }, function(res)
+        vim.schedule(function()
+            if res.code ~= 0 then
+                return vim.notify("Couldn't kill " .. name .. ": " .. vim.trim(res.stderr or res.stdout or ""), vim.log.levels.ERROR, { title = "Agents" })
+            end
+            vim.notify("Killed " .. name .. "; it can be resumed from Recently closed", vim.log.levels.INFO, { title = "Agents" })
+            closed_at = 0
+            refresh_hydra(true, poll)
+        end)
+    end)
+end
+
 local function kill_session()
     local m = panel.lines_meta[vim.api.nvim_win_get_cursor(0)[1]]
     local s = m and m.session
@@ -1076,16 +1089,7 @@ local function kill_session()
     if vim.fn.confirm(prompt, "&Kill\n&Cancel", 2) ~= 1 then
         return
     end
-    vim.system({ "timeout", "10", "hydra-acp", "session", "kill", h.sessionId }, { text = true }, function(res)
-        vim.schedule(function()
-            if res.code ~= 0 then
-                return vim.notify("Couldn't kill " .. name .. ": " .. vim.trim(res.stderr or res.stdout or ""), vim.log.levels.ERROR, { title = "Agents" })
-            end
-            vim.notify("Killed " .. name .. "; it can be resumed from Recently closed", vim.log.levels.INFO, { title = "Agents" })
-            closed_at = 0
-            refresh_hydra(true, poll)
-        end)
-    end)
+    hydra_kill(h.sessionId, name)
 end
 
 -- Everything that can be picked up: hydra sessions no client is attached to, then recently closed ones.
@@ -1269,6 +1273,37 @@ local function track_approvals(group)
     vim.g.cc_tracks_approvals = true
 end
 
+-- Closing a chat (<C-c>) fires ChatClosed while the chat is still registered; quitting nvim only disconnects,
+-- so a hydra session survives nvim but not an explicit close. The check waits until this client has detached,
+-- so a session another client is still attached to is left running.
+local CLOSE_DETACH_MS = 1500
+
+local function kill_hydra_on_close(group)
+    vim.api.nvim_create_autocmd("User", {
+        group = group,
+        pattern = "CodeCompanionChatClosed",
+        callback = function(args)
+            local bufnr = args.data and args.data.bufnr
+            local ok, chat_mod = pcall(require, "codecompanion.interactions.chat")
+            local chat = ok and bufnr and chat_mod.buf_get_chat(bufnr)
+            local id = chat and chat.adapter and chat.adapter.name == config.options.adapters.hydra and chat.acp_connection and chat.acp_connection.session_id
+            if not id then
+                return
+            end
+            local name = (chat.opts and chat.opts.title) or chat.title or id
+            vim.defer_fn(function()
+                refresh_hydra(true, function()
+                    for _, h in pairs(hydra.by_upstream) do
+                        if h.sessionId == id and h.status ~= "cold" and (h.attachedClients or 0) == 0 then
+                            return hydra_kill(id, name)
+                        end
+                    end
+                end)
+            end, CLOSE_DETACH_MS)
+        end,
+    })
+end
+
 local timer
 
 function M.setup(user_opts)
@@ -1277,6 +1312,9 @@ function M.setup(user_opts)
     define_highlights()
     local group = vim.api.nvim_create_augroup("AgentFeed", { clear = true })
     track_approvals(group)
+    if opts.kill_hydra_on_close then
+        kill_hydra_on_close(group)
+    end
     vim.api.nvim_create_autocmd("ColorScheme", { group = group, callback = define_highlights })
     vim.api.nvim_create_autocmd({ "WinEnter", "BufWinEnter", "FocusGained" }, {
         group = group,

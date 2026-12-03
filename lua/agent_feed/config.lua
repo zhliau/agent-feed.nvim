@@ -8,6 +8,8 @@ M.defaults = {
         claude = "claude_code",
         hydra = "claude_hydra",
     },
+    -- Kill a chat's hydra session when the chat is closed (<C-c>); quitting nvim leaves it running
+    kill_hydra_on_close = true,
     -- false skips a mapping
     keymaps = {
         toggle = "<Leader>aa",
