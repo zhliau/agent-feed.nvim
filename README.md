@@ -1,0 +1,107 @@
+# agent-feed.nvim
+
+A live panel of every Claude Code session on your machine and its subagents, for people who run several agents at once from [codecompanion.nvim](https://github.com/olimorris/codecompanion.nvim) chats, `claude` in tmux, or [hydra-acp](https://www.npmjs.com/package/@hydra-acp/cli).
+
+```
+Sessions  ? help
+ ▸● nvim-cc           Fix the flaky login test                     busy    nvim  ~/src/app
+  ! api ✦             Add rate limits to the upload endpoint       waiting tmux  ~/src/api  ← permission prompt
+
+Subagents
+✦ ✓ done      2m  Find every caller of parse_config  [Explore · Fix the flaky login test]
+
+Recently closed  <CR> resume in a chat here · t in tmux
+  ·  40m  Migrate the settings page to the new form       hydra ~/src/app
+```
+
+- **State at a glance**: busy, idle, waiting for you (and on what), subagents running, done or stale. Finished work stays marked unread (`✦`) until you look at it.
+- **Statusline counts** and `vim.notify` messages when a session starts waiting or finishes.
+- **Jump**: `<CR>` goes to the session wherever it runs: a codecompanion chat in this nvim or another one (over RPC), or a `claude` tmux pane.
+- **Resume**: closed sessions from the last 6 hours, and hydra sessions with no client attached, reopen in a codecompanion chat here or in a new tmux window. `:AgentResume` is a picker for the same list.
+- **Preview** the last few assistant messages, and **kill** a hydra session.
+
+It reads the files Claude Code already writes under `~/.claude` (`sessions/<pid>.json` and project transcripts), so it needs no hooks or daemon. It polls every 2 seconds and does the heavier transcript scans only while the panel is open.
+
+Linux-oriented: process lookups read `/proc`. Run `:checkhealth agent_feed` to see what is available.
+
+## Requirements
+
+- Neovim 0.11+
+- Claude Code
+- Optional: codecompanion.nvim with the `claude_code` ACP adapter (to open sessions in chats), tmux, hydra-acp
+
+## Install (lazy.nvim)
+
+```lua
+{
+    "zhliau/agent-feed.nvim",
+    opts = {},
+}
+```
+
+### Sessions that outlive nvim
+
+`require("agent_feed.adapters").claude_hydra()` builds codecompanion's `claude_code` adapter launched through `hydra-acp`, so the session keeps running when nvim quits. The feed reopens hydra sessions through it.
+
+```lua
+require("codecompanion").setup({
+    adapters = {
+        acp = {
+            claude_hydra = function()
+                -- agent = the agent name in ~/.hydra-acp/config.json; extend is merged over the adapter
+                return require("agent_feed.adapters").claude_hydra({ agent = "claude" })
+            end,
+        },
+    },
+})
+```
+
+### Statusline
+
+`require("agent_feed").statusline()` returns the counts (`✦` finished and unread, `!` waiting for you, `●` busy, `▶` subagents running), and `statusline_color()` returns a highlight group name. For lualine:
+
+```lua
+{
+    function() return require("agent_feed").statusline() end,
+    color = function() return require("agent_feed").statusline_color() end,
+    on_click = function() require("agent_feed").toggle() end,
+}
+```
+
+## Configuration
+
+Defaults:
+
+```lua
+require("agent_feed").setup({
+    claude_dir = "~/.claude",
+    poll_ms = 2000,
+    -- codecompanion adapters used to reopen a session: hydra for sessions hydra-acp knows, claude otherwise
+    adapters = { claude = "claude_code", hydra = "claude_hydra" },
+    -- false skips a mapping
+    keymaps = { toggle = "<Leader>aa", mark_all_read = "<Leader>ar", resume = "<Leader>as" },
+})
+```
+
+## Panel keys
+
+`:AgentFeed` toggles the panel. In it, `?` shows this list:
+
+| Key | Action |
+| --- | --- |
+| `<CR>` | Jump to the session (a subagent jumps to its parent); open a closed or unattached one in a chat here |
+| `t` | Open a closed or hydra session in a new tmux window |
+| `x` | Kill a hydra session (it stays resumable) |
+| `K` | Preview recent output |
+| `r` / `R` | Mark this row / everything read |
+| `q` | Close |
+
+Highlight groups are all `AgentFeed*` and link to standard groups with `default = true`, so a colorscheme or `:hi` wins.
+
+## How "waiting" stays accurate
+
+Claude Code marks an SDK session as waiting on a "permission prompt" whenever it asks the client about a tool, including tools codecompanion approves by itself. The plugin records on each chat buffer whether codecompanion is really showing an approval (`b:cc_approval_pending`), and the feed asks every nvim for it, so those sessions show as busy instead.
+
+## License
+
+MIT
