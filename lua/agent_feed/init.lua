@@ -962,6 +962,55 @@ local function forget_closed(id)
     render()
 end
 
+local LOADING_NS = vim.api.nvim_create_namespace("agent_feed_loading")
+local SPINNER = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
+
+-- session/load is a synchronous request that blocks input until the replay ends; vim.wait still runs
+-- scheduled callbacks, so the timer can redraw the spinner while it waits.
+local function loading_indicator(bufnr)
+    local timer = uv.new_timer()
+    local frame, text, mark = 1, "Connecting to the agent…", nil
+    local function draw()
+        if not vim.api.nvim_buf_is_valid(bufnr) then
+            return false
+        end
+        local last = vim.api.nvim_buf_line_count(bufnr) - 1
+        mark = vim.api.nvim_buf_set_extmark(bufnr, LOADING_NS, last, 0, {
+            id = mark,
+            virt_lines = { { { SPINNER[frame] .. " " .. text, "DiagnosticInfo" } } },
+        })
+        return true
+    end
+    local function stop()
+        if not timer:is_closing() then
+            timer:stop()
+            timer:close()
+        end
+        if vim.api.nvim_buf_is_valid(bufnr) then
+            vim.api.nvim_buf_clear_namespace(bufnr, LOADING_NS, 0, -1)
+        end
+    end
+    draw()
+    timer:start(100, 100, vim.schedule_wrap(function()
+        if timer:is_closing() then
+            return
+        end
+        frame = frame % #SPINNER + 1
+        if not draw() then
+            return stop()
+        end
+        vim.cmd.redraw()
+    end))
+    return {
+        set = function(t)
+            text = t
+            draw()
+            vim.cmd.redraw()
+        end,
+        stop = stop,
+    }
+end
+
 -- Opening a chat normally sends session/new before anything can be loaded, which leaves an empty session
 -- behind (a live agent, under hydra). Presetting session_id makes the chat's own connect skip that, then
 -- session/load attaches it to the chosen one. The chat window's cwd is set first because the load sends getcwd().
@@ -989,14 +1038,17 @@ function M.open_in_chat(target)
             vim.cmd.lcd(vim.fn.fnameescape(target.cwd))
         end)
     end
+    local loading = loading_indicator(chat.bufnr)
     local deadline = uv.now() + 30000
     local function load()
         if not conn:is_ready() then
             if uv.now() > deadline then
+                loading.stop()
                 return vim.notify("The agent didn't connect within 30s", vim.log.levels.ERROR, { title = "Agents" })
             end
             return vim.defer_fn(load, 200)
         end
+        loading.set("Loading chat history…")
         local updates = {}
         local loaded = in_chat_win(function()
             return conn:load_session(target.session_id, {
@@ -1006,9 +1058,11 @@ function M.open_in_chat(target)
             })
         end)
         if not loaded then
+            loading.stop()
             return vim.notify("Couldn't load " .. (target.title or target.session_id), vim.log.levels.ERROR, { title = "Agents" })
         end
         require("codecompanion.interactions.chat.acp.commands").link_buffer_to_session(chat.bufnr, conn.session_id)
+        loading.stop()
         require("codecompanion.interactions.chat.acp.render").restore_session(chat, updates)
         if target.title then
             chat:set_title(target.title)
