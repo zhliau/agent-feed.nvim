@@ -2,17 +2,7 @@
 
 A live panel of every Claude Code session on your machine and its subagents, for people who run several agents at once from [codecompanion.nvim](https://github.com/olimorris/codecompanion.nvim) chats, `claude` in tmux, or [hydra-acp](https://www.npmjs.com/package/@hydra-acp/cli).
 
-```
-Sessions  ? help
- ▸● nvim-cc           Fix the flaky login test                     busy    nvim  ~/src/app
-  ! api ✦             Add rate limits to the upload endpoint       waiting tmux  ~/src/api  ← permission prompt
-
-Subagents
-✦ ✓ done      2m  Find every caller of parse_config  [Explore · Fix the flaky login test]
-
-Recently closed  <CR> resume in a chat here · t in tmux
-  ·  40m  Migrate the settings page to the new form       hydra ~/src/app
-```
+![The agent feed panel](assets/panel.png)
 
 - **State at a glance**: busy, idle, waiting for you (and on what), subagents running, done or stale. Finished work stays marked unread (`✦`) until you look at it.
 - **Statusline counts** and `vim.notify` messages when a session starts waiting or finishes.
