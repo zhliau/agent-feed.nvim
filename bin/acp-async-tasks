@@ -1,0 +1,52 @@
+#!/usr/bin/env -S python3 -I
+"""Run an ACP agent and ask it to report its background tasks, for clients that go through hydra.
+
+usage: acp-async-tasks AGENT [ARG...]      e.g. acp-async-tasks claude-agent-acp
+
+hydra-acp starts agents with empty client capabilities, so claude-agent-acp never says when a background
+job starts or ends. This adds that one capability to the initialize request and passes everything else
+through untouched. The agent writes straight to our stdout.
+"""
+import json
+import signal
+import subprocess
+import sys
+
+CAPABILITY = "asyncTasks"
+
+
+def with_capability(line):
+    try:
+        message = json.loads(line)
+    except ValueError:
+        return line
+    if not isinstance(message, dict) or message.get("method") != "initialize":
+        return line
+    air = message
+    for key in ("params", "clientCapabilities", "_meta", "jetbrains", "air"):
+        if not isinstance(air.get(key), dict):
+            air[key] = {}
+        air = air[key]
+    air.setdefault("version", 1)
+    air["capabilities"] = sorted({*air.get("capabilities", []), CAPABILITY})
+    return json.dumps(message, separators=(",", ":")).encode() + b"\n"
+
+
+if len(sys.argv) < 2:
+    sys.exit(__doc__)
+try:
+    agent = subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE)
+except OSError as error:
+    sys.exit(f"acp-async-tasks: {error}")
+for name in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(name, lambda number, _: agent.send_signal(number))
+
+try:
+    for line in sys.stdin.buffer:
+        agent.stdin.write(with_capability(line))
+        agent.stdin.flush()
+    agent.stdin.close()
+except BrokenPipeError:
+    pass  # The agent has exited; its exit code says why.
+code = agent.wait()
+sys.exit(code if code >= 0 else 128 - code)
