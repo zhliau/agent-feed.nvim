@@ -8,7 +8,6 @@ local jobs = require("agent_feed.jobs")
 local M = {}
 
 local uv = vim.uv or vim.loop
-local CLAUDE_DIR = vim.fn.expand(config.defaults.claude_dir)
 -- A subagent whose transcript hasn't moved in this long is assumed abandoned.
 local STALE_SECS = 15 * 60
 local SHOW_DONE_SECS = 2 * 60 * 60
@@ -135,7 +134,7 @@ local transcripts = {}
 
 local function session_transcript(s)
     transcripts[s.sessionId] = transcripts[s.sessionId]
-        or vim.fn.glob(CLAUDE_DIR .. "/projects/*/" .. s.sessionId .. ".jsonl", false, true)[1]
+        or vim.fn.glob(s.account.dir .. "/projects/*/" .. s.sessionId .. ".jsonl", false, true)[1]
     return transcripts[s.sessionId]
 end
 
@@ -244,13 +243,19 @@ end
 
 local function scan()
     local sessions, subagents = {}, {}
-    for _, path in ipairs(vim.fn.glob(CLAUDE_DIR .. "/sessions/*.json", false, true)) do
-        local s = decode(read_file(path) or "")
-        if s and s.sessionId and pid_alive(s.pid) then
-            local info = live_details(s)
-            s.ai_title, s.context = info.title, info.context
-            s.tasks = running_tasks(s, info.tasks)
-            table.insert(sessions, s)
+    -- A copied or symlinked folder repeats sessions; the first account keeps them
+    local owner = {}
+    for _, account in ipairs(config.options.accounts) do
+        for _, path in ipairs(vim.fn.glob(account.dir .. "/sessions/*.json", false, true)) do
+            local s = decode(read_file(path) or "")
+            if s and s.sessionId and pid_alive(s.pid) and (owner[s.sessionId] or account) == account then
+                owner[s.sessionId] = account
+                s.account = account
+                local info = live_details(s)
+                s.ai_title, s.context = info.title, info.context
+                s.tasks = running_tasks(s, info.tasks)
+                table.insert(sessions, s)
+            end
         end
     end
     table.sort(sessions, function(a, b)
@@ -259,7 +264,7 @@ local function scan()
 
     local now = os.time()
     for _, s in ipairs(sessions) do
-        local dirs = vim.fn.glob(CLAUDE_DIR .. "/projects/*/" .. s.sessionId .. "/subagents", false, true)
+        local dirs = vim.fn.glob(s.account.dir .. "/projects/*/" .. s.sessionId .. "/subagents", false, true)
         for _, dir in ipairs(dirs) do
             for _, jsonl in ipairs(vim.fn.glob(dir .. "/agent-*.jsonl", false, true)) do
                 local stat = uv.fs_stat(jsonl)
@@ -373,15 +378,18 @@ local function refresh_closed(force)
     for _, s in ipairs(state.sessions) do
         live[s.sessionId] = true
     end
-    local now, closed = os.time(), {}
-    for _, path in ipairs(vim.fn.glob(CLAUDE_DIR .. "/projects/*/*.jsonl", false, true)) do
-        local id = path:match("([%w-]+)%.jsonl$")
-        local stat = uv.fs_stat(path)
-        local mtime = stat and stat.mtime.sec or 0
-        if id and not live[id] and not resumed[id] and now - mtime < CLOSED_SECS then
-            local info = closed_details(path, mtime)
-            if info.title then
-                table.insert(closed, { sessionId = id, path = path, cwd = info.cwd, title = info.title, last_prompt = info.last_prompt or nil, context = info.context, mtime = mtime })
+    local now, closed, owner = os.time(), {}, {}
+    for _, account in ipairs(config.options.accounts) do
+        for _, path in ipairs(vim.fn.glob(account.dir .. "/projects/*/*.jsonl", false, true)) do
+            local id = path:match("([%w-]+)%.jsonl$")
+            local stat = uv.fs_stat(path)
+            local mtime = stat and stat.mtime.sec or 0
+            if id and not live[id] and not resumed[id] and now - mtime < CLOSED_SECS and (owner[id] or account) == account then
+                owner[id] = account
+                local info = closed_details(path, mtime)
+                if info.title then
+                    table.insert(closed, { sessionId = id, account = account, path = path, cwd = info.cwd, title = info.title, last_prompt = info.last_prompt or nil, context = info.context, mtime = mtime })
+                end
             end
         end
     end
@@ -542,6 +550,19 @@ local function duration(seconds)
     return ("%dh%02dm"):format(math.floor(seconds / 3600), math.floor(seconds % 3600 / 60))
 end
 
+-- Names the account on a row; empty when there is only one
+local function account_tag(account)
+    local accounts = config.options.accounts
+    if #accounts == 1 then
+        return ""
+    end
+    local width = 0
+    for _, a in ipairs(accounts) do
+        width = math.max(width, vim.fn.strdisplaywidth(a.name))
+    end
+    return pad(account.name, width) .. " "
+end
+
 local CLOSED_LABEL_WIDTH = 60
 
 -- The title is capped so the last prompt always gets some room.
@@ -599,6 +620,7 @@ local function render()
             { " " },
             { pad(s.kind == "bg" and "bg" or s.entrypoint == "cli" and "tmux" or h and "hydra" or "nvim", 5), "AgentFeedDim" },
             { " " },
+            { account_tag(s.account), "AgentFeedDim" },
             { vim.fn.fnamemodify(s.cwd or "", ":~"), "AgentFeedDim" },
         }
         if s.status == "waiting" then
@@ -676,6 +698,7 @@ local function render()
             { " " },
             { pad(hydra.by_upstream[c.sessionId] and "hydra" or "", 5), "AgentFeedDim" },
             { " " },
+            { account_tag(c.account), "AgentFeedDim" },
             { vim.fn.fnamemodify(c.cwd or "", ":~"), "AgentFeedDim" },
         }, { closed = c })
     end
@@ -1299,24 +1322,45 @@ function M.open_in_chat(target)
 end
 
 -- Sessions hydra knows are loaded through it so they keep running after this nvim quits; the rest load
--- straight into claude-agent-acp, which resumes Claude's own transcript.
-local function chat_target(claude_session_id, title, cwd)
-    local adapters = config.options.adapters
+-- straight into claude-agent-acp, which resumes Claude's own transcript. Returns nil when the account has no
+-- adapter for it: another account's adapter wouldn't find the session.
+local function chat_target(account, claude_session_id, title, cwd)
     local h = hydra.by_upstream[claude_session_id]
-    if h then
-        return { adapter = adapters.hydra, session_id = h.sessionId, title = title or h.title, cwd = h.cwd or cwd }
+    local key = h and "hydra" or "claude"
+    local adapter = account.adapters[key]
+    if not adapter then
+        vim.notify(
+            ("Can't open this session in a chat: account %s has no adapters.%s. Press t in the panel to open it in tmux."):format(account.name, key),
+            vim.log.levels.WARN,
+            { title = "Agents" }
+        )
+        return nil
     end
-    return { adapter = adapters.claude, session_id = claude_session_id, title = title, cwd = cwd }
+    if h then
+        return { adapter = adapter, session_id = h.sessionId, title = title or h.title, cwd = h.cwd or cwd }
+    end
+    return { adapter = adapter, session_id = claude_session_id, title = title, cwd = cwd }
 end
 
 local function resume_in_chat(c)
-    M.open_in_chat(chat_target(c.sessionId, c.title, c.cwd))
-    forget_closed(c.sessionId)
+    local target = chat_target(c.account, c.sessionId, c.title, c.cwd)
+    if target then
+        M.open_in_chat(target)
+        forget_closed(c.sessionId)
+    end
+end
+
+-- The tmux server may carry another account's CLAUDE_CONFIG_DIR, so it is always set or cleared. The default
+-- folder needs it cleared: when it is set, Claude Code looks for .claude.json inside the folder instead of in ~.
+local function claude_cmd(account, args)
+    local env = account.dir == vim.fn.expand("~/.claude") and { "env", "-u", "CLAUDE_CONFIG_DIR" }
+        or { "env", "CLAUDE_CONFIG_DIR=" .. account.dir }
+    return vim.list_extend(vim.list_extend(env, { "claude" }), args)
 end
 
 local function resume_in_tmux(c)
     local h = hydra.by_upstream[c.sessionId]
-    local cmd = h and { "hydra-acp", "--session", h.sessionId } or { "claude", "--resume", c.sessionId }
+    local cmd = h and { "hydra-acp", "--session", h.sessionId } or claude_cmd(c.account, { "--resume", c.sessionId })
     if tmux_window(c.cwd, c.title, cmd) then
         forget_closed(c.sessionId)
     end
@@ -1340,7 +1384,7 @@ local function jump()
         if pane then
             select_tmux_pane(pane)
         elseif s.kind == "bg" then
-            tmux_window(s.cwd, label(s), { "claude", "attach", s.jobId or s.sessionId:sub(1, 8) })
+            tmux_window(s.cwd, label(s), claude_cmd(s.account, { "attach", s.jobId or s.sessionId:sub(1, 8) }))
         end
         return
     end
@@ -1349,7 +1393,8 @@ local function jump()
     if h then
         local pane = (h.attachedClients or 0) > 0 and focus_chat_anywhere(h.sessionId)
         if not pane then
-            return M.open_in_chat(chat_target(s.sessionId, title(s), s.cwd))
+            local target = chat_target(s.account, s.sessionId, title(s), s.cwd)
+            return target and M.open_in_chat(target)
         end
         if pane ~= "" and pane ~= vim.env.TMUX_PANE then
             select_tmux_pane(pane)
@@ -1432,11 +1477,11 @@ function M.resume_picker()
         for _, s in ipairs(state.sessions) do
             local h = hydra.by_upstream[s.sessionId]
             if h and (h.attachedClients or 0) == 0 then
-                table.insert(items, { id = s.sessionId, title = title(s) or h.title or s.sessionId, cwd = s.cwd, context = s.context, when = "live", tag = "hydra" })
+                table.insert(items, { id = s.sessionId, account = s.account, title = title(s) or h.title or s.sessionId, cwd = s.cwd, context = s.context, when = "live", tag = "hydra" })
             end
         end
         for _, c in ipairs(state.closed) do
-            table.insert(items, { id = c.sessionId, title = c.title, cwd = c.cwd, context = c.context, when = ago(c.mtime), tag = hydra.by_upstream[c.sessionId] and "hydra" or "", closed = c })
+            table.insert(items, { id = c.sessionId, account = c.account, title = c.title, cwd = c.cwd, context = c.context, when = ago(c.mtime), tag = hydra.by_upstream[c.sessionId] and "hydra" or "", closed = c })
         end
         if #items == 0 then
             return vim.notify("Nothing to resume", vim.log.levels.INFO, { title = "Agents" })
@@ -1445,7 +1490,7 @@ function M.resume_picker()
             prompt = "Resume session",
             format_item = function(it)
                 local text = it.closed and table.concat({ closed_label(it.closed, 60) }) or fit(it.title, 60)
-                return ("%-5s %s %5s %-5s %s"):format(it.when, pad(text, 60), it.context or "", it.tag, vim.fn.fnamemodify(it.cwd or "", ":~"))
+                return ("%-5s %s %5s %-5s %s"):format(it.when, pad(text, 60), it.context or "", it.tag, account_tag(it.account) .. vim.fn.fnamemodify(it.cwd or "", ":~"))
             end,
         }, function(it)
             if not it then
@@ -1454,7 +1499,10 @@ function M.resume_picker()
             if it.closed then
                 return resume_in_chat(it.closed)
             end
-            M.open_in_chat(chat_target(it.id, it.title, it.cwd))
+            local target = chat_target(it.account, it.id, it.title, it.cwd)
+            if target then
+                M.open_in_chat(target)
+            end
         end)
     end)
 end
@@ -1620,7 +1668,10 @@ local function kill_hydra_on_close(group)
             local bufnr = args.data and args.data.bufnr
             local ok, chat_mod = pcall(require, "codecompanion.interactions.chat")
             local chat = ok and bufnr and chat_mod.buf_get_chat(bufnr)
-            local id = chat and chat.adapter and chat.adapter.name == config.options.adapters.hydra and chat.acp_connection and chat.acp_connection.session_id
+            local on_hydra = chat and chat.adapter and vim.iter(config.options.accounts):any(function(account)
+                return account.adapters.hydra == chat.adapter.name
+            end)
+            local id = on_hydra and chat.acp_connection and chat.acp_connection.session_id
             if not id then
                 return
             end
@@ -1642,7 +1693,6 @@ local timer
 
 function M.setup(user_opts)
     local opts = config.set(user_opts)
-    CLAUDE_DIR = vim.fn.expand(opts.claude_dir)
     define_highlights()
     local group = vim.api.nvim_create_augroup("AgentFeed", { clear = true })
     track_approvals(group)

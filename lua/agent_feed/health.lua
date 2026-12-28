@@ -25,11 +25,13 @@ function M.check()
             vim.health.warn(("%s not found; needed for %s"):format(t[1], t[2]))
         end
     end
-    local dir = vim.fn.expand(require("agent_feed.config").options.claude_dir)
-    if vim.fn.isdirectory(dir .. "/sessions") == 1 then
-        vim.health.ok("Claude Code session files in " .. dir .. "/sessions")
-    else
-        vim.health.warn("No " .. dir .. "/sessions; the feed will be empty")
+    for _, account in ipairs(require("agent_feed.config").options.accounts) do
+        local dir = account.dir .. "/sessions"
+        if vim.fn.isdirectory(dir) == 1 then
+            vim.health.ok(("%s: Claude Code session files in %s"):format(account.name, dir))
+        else
+            vim.health.warn(("%s: no %s; the feed won't show this account's sessions"):format(account.name, dir))
+        end
     end
 end
 

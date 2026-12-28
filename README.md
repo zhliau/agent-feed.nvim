@@ -12,7 +12,7 @@ A live panel of every Claude Code session on your machine and its subagents, for
 - **Local LLMs and other jobs**: anything that runs through `agent-job`, or writes a small JSON file, is listed with its model, run time and result.
 - **Preview** the last few assistant messages, and **kill** a hydra session.
 
-It reads the files Claude Code already writes under `~/.claude` (`sessions/<pid>.json` and project transcripts), so it needs no hooks or daemon. It polls every 2 seconds and does the heavier transcript scans only while the panel is open.
+It reads the files Claude Code already writes under `~/.claude`, or each folder in `accounts` (`sessions/<pid>.json` and project transcripts), so it needs no hooks or daemon. It polls every 2 seconds and does the heavier transcript scans only while the panel is open.
 
 Linux-oriented: process lookups read `/proc`. Run `:checkhealth agent_feed` to see what is available.
 
@@ -66,17 +66,33 @@ Defaults:
 
 ```lua
 require("agent_feed").setup({
-    claude_dir = "~/.claude",
+    -- one entry per Claude config folder; see "Several accounts"
+    accounts = {
+        { name = "claude", dir = "~/.claude", adapters = { claude = "claude_code", hydra = "claude_hydra" } },
+    },
     jobs_dir = "~/.local/state/agent-feed/jobs",
     poll_ms = 2000,
-    -- codecompanion adapters used to reopen a session: hydra for sessions hydra-acp knows, claude otherwise
-    adapters = { claude = "claude_code", hydra = "claude_hydra" },
     -- kill a chat's hydra session when the chat is closed (<C-c>); quitting nvim leaves it running
     kill_hydra_on_close = true,
     -- false skips a mapping
     keymaps = { toggle = "<Leader>aa", mark_all_read = "<Leader>ar", resume = "<Leader>as" },
 })
 ```
+
+### Several accounts
+
+If you run a second Claude account with its own `CLAUDE_CONFIG_DIR`, list both folders. Rows then show the account's name.
+
+```lua
+accounts = {
+    { name = "home", dir = "~/.claude", adapters = { claude = "claude_code", hydra = "claude_hydra" } },
+    { name = "work", dir = "~/.claude-work", adapters = { hydra = "claude_work_hydra" } },
+},
+```
+
+`adapters` are the codecompanion adapters that reopen the account's sessions in a chat: `hydra` for sessions hydra-acp knows, `claude` for the rest. Leave one out if the account doesn't have it. The feed never falls back to another account's adapter; `t` still opens the session in tmux with the right folder.
+
+`accounts` replaces the earlier `claude_dir` and `adapters` options, which are no longer read.
 
 ## Panel keys
 
