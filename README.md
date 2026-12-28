@@ -4,10 +4,12 @@ A live panel of every Claude Code session on your machine and its subagents, for
 
 ![The agent feed panel](assets/panel.png)
 
-- **State at a glance**: busy, idle, waiting for you (and on what), subagents running, done or stale. Finished work stays marked unread (`✦`) until you look at it.
+- **State at a glance**: busy, idle, idle with a background task still running (and which), waiting for you (and on what), subagents running, done or stale. Finished work stays marked unread (`✦`) until you look at it.
 - **Statusline counts** and `vim.notify` messages when a session starts waiting or finishes.
 - **Jump**: `<CR>` goes to the session wherever it runs: a codecompanion chat in this nvim or another one (over RPC), or a `claude` tmux pane.
 - **Resume**: closed sessions from the last 6 hours, and hydra sessions with no client attached, reopen in a codecompanion chat here or in a new tmux window. `:AgentResume` is a picker for the same list.
+- **Context size**: each session shows how many tokens its context holds (`141k`), so you can tell whether to resume it or start fresh. `~` marks a session that was just compacted, where the size leaves out the system prompt and tools.
+- **Local LLMs and other jobs**: anything that runs through `agent-job`, or writes a small JSON file, is listed with its model, run time and result.
 - **Preview** the last few assistant messages, and **kill** a hydra session.
 
 It reads the files Claude Code already writes under `~/.claude` (`sessions/<pid>.json` and project transcripts), so it needs no hooks or daemon. It polls every 2 seconds and does the heavier transcript scans only while the panel is open.
@@ -65,6 +67,7 @@ Defaults:
 ```lua
 require("agent_feed").setup({
     claude_dir = "~/.claude",
+    jobs_dir = "~/.local/state/agent-feed/jobs",
     poll_ms = 2000,
     -- codecompanion adapters used to reopen a session: hydra for sessions hydra-acp knows, claude otherwise
     adapters = { claude = "claude_code", hydra = "claude_hydra" },
@@ -81,7 +84,7 @@ require("agent_feed").setup({
 
 | Key | Action |
 | --- | --- |
-| `<CR>` | Jump to the session (a subagent jumps to its parent); open a closed or unattached one in a chat here |
+| `<CR>` | Jump to the session (a subagent jumps to its parent, a job shows its output); open a closed or unattached one in a chat here |
 | `t` | Open a closed or hydra session in a new tmux window |
 | `x` | Kill a hydra session (it stays resumable; an attached chat stays open with a "Session stopped" marker) |
 | `K` | Preview recent output |
@@ -89,6 +92,27 @@ require("agent_feed").setup({
 | `q` | Close |
 
 Highlight groups are all `AgentFeed*` and link to standard groups with `default = true`, so a colorscheme or `:hi` wins.
+
+## Jobs
+
+Work that isn't a Claude Code session, such as a local LLM run, shows up under "Jobs" while it runs and for 2 hours after. Put `bin/agent-job` on your `PATH` and start the command through it:
+
+```sh
+agent-job -t "Tidy the parser" -m qwen4-35b -- opencode run "tidy up src/parser.lua"
+```
+
+It passes output, signals and the exit code through, and saves the output for `K`. A runner that already writes a log can name it with `-l`; a `.jsonl` log is read as Claude Code `stream-json`.
+
+A tool can also write the file itself, as `<jobs_dir>/<any id>.json`. Replace it in one step (write a temporary file, then rename):
+
+| Field | | |
+| --- | --- | --- |
+| `title` | required | What the job is doing |
+| `pid` | required | A process that lives as long as the job. If it's gone without `finished_at`, the job shows as stale |
+| `started_at` | | Unix seconds |
+| `finished_at`, `exit_code` | | Written when it ends. A non-zero `exit_code` shows as failed |
+| `runner`, `model`, `cwd` | | Shown beside the title |
+| `log` | | Path that `K` previews |
 
 ## How "waiting" stays accurate
 

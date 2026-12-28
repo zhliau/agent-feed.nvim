@@ -2,6 +2,8 @@ local M = {}
 
 M.defaults = {
     claude_dir = "~/.claude",
+    -- Where local LLM runs and other jobs write their files (see "Jobs" in the README)
+    jobs_dir = (vim.env.XDG_STATE_HOME or "~/.local/state") .. "/agent-feed/jobs",
     poll_ms = 2000,
     -- Adapters used to reopen a session in a chat: hydra for sessions the hydra-acp daemon knows, claude otherwise
     adapters = {

@@ -1,0 +1,89 @@
+#!/usr/bin/env -S python3 -I
+"""Run a command and show it as a job in agent-feed.nvim.
+
+usage: agent-job -t TITLE [-r RUNNER] [-m MODEL] [-l LOG] -- COMMAND [ARG...]
+
+  -t  what the job is doing
+  -r  the tool doing it (default: the command's name)
+  -m  the model it uses
+  -l  a log the command writes itself; without it, output is shown and also saved to a log
+
+Exits with the command's exit code. Files go to $AGENT_FEED_JOBS_DIR, by default
+~/.local/state/agent-feed/jobs, and are removed a day after they were last written.
+"""
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+KEEP_SECONDS = 24 * 60 * 60
+
+parser = argparse.ArgumentParser(prog="agent-job", usage=__doc__.split("\n")[2][7:])
+parser.add_argument("-t", dest="title", required=True)
+parser.add_argument("-r", dest="runner")
+parser.add_argument("-m", dest="model")
+parser.add_argument("-l", dest="log")
+parser.add_argument("command", nargs="+")
+args = parser.parse_args()
+
+state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+jobs_dir = Path(os.environ.get("AGENT_FEED_JOBS_DIR") or state_home / "agent-feed/jobs")
+jobs_dir.mkdir(parents=True, exist_ok=True)
+for old in jobs_dir.iterdir():
+    if old.suffix in (".json", ".log", ".tmp") and time.time() - old.stat().st_mtime > KEEP_SECONDS:
+        old.unlink(missing_ok=True)
+
+job_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+job_file = jobs_dir / f"{job_id}.json"
+own_log = None if args.log else jobs_dir / f"{job_id}.log"
+job = {
+    "title": args.title,
+    "pid": os.getpid(),
+    "started_at": int(time.time()),
+    "runner": args.runner or os.path.basename(args.command[0]),
+    "model": args.model,
+    "cwd": os.getcwd(),
+    "log": os.path.abspath(args.log or own_log),
+}
+
+
+def save():
+    temporary = job_file.with_suffix(".tmp")
+    temporary.write_text(json.dumps(job))
+    temporary.replace(job_file)
+
+
+def finish(exit_code):
+    job.update(finished_at=int(time.time()), exit_code=exit_code)
+    save()
+    sys.exit(exit_code)
+
+
+save()
+try:
+    child = subprocess.Popen(
+        args.command,
+        stdout=subprocess.PIPE if own_log else None,
+        stderr=subprocess.STDOUT if own_log else None,
+    )
+except OSError as error:
+    print(f"agent-job: {error}", file=sys.stderr)
+    finish(127)
+
+for name in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(name, lambda number, frame: child.send_signal(number))
+
+if own_log:
+    with open(own_log, "wb") as log:
+        while chunk := child.stdout.read1(65536):
+            log.write(chunk)
+            log.flush()
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+
+code = child.wait()
+finish(code if code >= 0 else 128 - code)

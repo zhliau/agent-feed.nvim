@@ -3,6 +3,7 @@
 -- busy/idle/waiting status, and writes each subagent to
 -- ~/.claude/projects/<project>/<sessionId>/subagents/agent-<id>.{jsonl,meta.json}.
 local config = require("agent_feed.config")
+local jobs = require("agent_feed.jobs")
 
 local M = {}
 
@@ -20,7 +21,7 @@ local CLOSED_REFRESH_SECS = 15
 
 local label, title, refresh_titles, needs_check, reconcile_waiting, record_focus, focused_session
 
-local state = { sessions = {}, subagents = {}, closed = {}, seen = {}, unseen = {}, first_scan = true, focus = nil }
+local state = { sessions = {}, subagents = {}, jobs = {}, closed = {}, seen = {}, unseen = {}, first_scan = true, focus = nil }
 local panel = { buf = nil, win = nil, lines_meta = {} }
 
 local function read_file(path)
@@ -95,6 +96,41 @@ local function prompt_label(jsonl)
     return prompt_labels[jsonl] or nil
 end
 
+-- The context the newest of these transcript lines leaves behind, e.g. "141k", or nil when none of them says.
+-- A reply's usage covers everything sent plus the reply. Compaction reports only what it kept, without the
+-- system prompt and tools, so that size is marked approximate until the next reply.
+local function context_size(lines)
+    for i = #lines, 1, -1 do
+        local line = lines[i]
+        local tokens, prefix
+        if line:find('"subtype":"compact_boundary"', 1, true) then
+            local rec = decode(line)
+            if rec and rec.subtype == "compact_boundary" then
+                tokens, prefix = rec.compactMetadata and rec.compactMetadata.postTokens, "~"
+                if not tokens then
+                    return "?"
+                end
+            end
+        elseif line:find('"type":"assistant"', 1, true) and line:find('"usage":{', 1, true) then
+            local rec = decode(line)
+            local usage = rec and rec.type == "assistant" and rec.message and rec.message.usage
+            if usage then
+                tokens = (usage.input_tokens or 0)
+                    + (usage.cache_creation_input_tokens or 0)
+                    + (usage.cache_read_input_tokens or 0)
+                    + (usage.output_tokens or 0)
+            end
+        end
+        -- Messages Claude Code writes itself, such as API errors, report zero usage
+        if tokens and tokens > 0 then
+            local size = tokens < 999500 and ("%dk"):format(math.max(1, math.floor(tokens / 1000 + 0.5)))
+                or ("%.1fM"):format(tokens / 1e6)
+            return (prefix or "") .. size
+        end
+    end
+    return nil
+end
+
 local transcripts = {}
 
 local function session_transcript(s)
@@ -103,20 +139,74 @@ local function session_transcript(s)
     return transcripts[s.sessionId]
 end
 
--- Claude Code appends an ai-title record whenever it retitles a session, so the latest one wins.
--- Only bytes added since the last poll are read; the first read covers the whole transcript once.
-local ai_titles = {}
+-- What the call that started a background task says it does. The call is normally among these lines; one that
+-- ran a while before moving to the background is further up the transcript.
+local function task_name(path, lines, call_id)
+    for _, source in ipairs({ lines, tail_lines(path, 1048576) }) do
+        for i = #source, 1, -1 do
+            if source[i]:find('"type":"tool_use","id":"' .. call_id, 1, true) then
+                local rec = decode(source[i])
+                for _, part in ipairs(rec and rec.message and rec.message.content or {}) do
+                    if part.id == call_id and part.input then
+                        return part.input.description or part.input.command
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
 
-local function ai_title(s)
+-- Keeps tasks (id -> { name, started }) up to date with the background commands and monitors these lines start
+-- and end. Background subagents aren't included, as they have transcripts of their own.
+local function track_tasks(tasks, path, lines)
+    for _, line in ipairs(lines) do
+        if line:find('"type":"queue-operation"', 1, true) and line:find("<task-notification>", 1, true) then
+            -- A monitor also notifies for each event; only a notification with a status is the end
+            local rec = decode(line)
+            local content = rec and type(rec.content) == "string" and rec.content or ""
+            for note in content:gmatch("<task%-notification>(.-)</task%-notification>") do
+                local id = note:match("<task%-id>([^<]+)</task%-id>")
+                if id and note:find("<status>", 1, true) then
+                    tasks[id] = nil
+                end
+            end
+        elseif line:find('"toolUseResult":{', 1, true)
+            and (line:find('"backgroundTaskId"', 1, true) or line:find('"taskId"', 1, true) or line:find('"task_id"', 1, true)) then
+            local rec = decode(line)
+            local result = rec and rec.toolUseResult
+            if type(result) == "table" then
+                -- Monitor's result has a timeout, which tells it apart from the to-do list tools' taskId
+                local id = result.backgroundTaskId or (result.timeoutMs and result.taskId)
+                if id then
+                    local content = rec.message and rec.message.content
+                    local call_id = type(content) == "table" and content[1] and content[1].tool_use_id
+                    local name = call_id and task_name(path, lines, call_id) or "background task"
+                    tasks[id] = { name = (vim.trim(name):gsub("%s+", " ")), started = rec.timestamp or "" }
+                elseif result.task_id and result.task_type then
+                    -- TaskStop, which sends no notification
+                    tasks[result.task_id] = nil
+                end
+            end
+        end
+    end
+end
+
+-- Claude Code appends an ai-title record whenever it retitles a session, so the latest one wins. The context
+-- size and background tasks are read along with it.
+-- Only bytes added since the last poll are read; the first read covers the whole transcript once.
+local live_info = {}
+
+local function live_details(s)
     local path = session_transcript(s)
     if not path then
-        return nil
+        return {}
     end
-    local entry = ai_titles[s.sessionId] or { offset = 0 }
-    ai_titles[s.sessionId] = entry
+    local entry = live_info[s.sessionId] or { offset = 0, tasks = {} }
+    live_info[s.sessionId] = entry
     local f = io.open(path, "r")
     if not f then
-        return entry.title
+        return entry
     end
     f:seek("set", entry.offset)
     local chunk = f:read("*a") or ""
@@ -124,14 +214,32 @@ local function ai_title(s)
     local complete = chunk:match(".*()\n")
     if complete then
         entry.offset = entry.offset + complete
-        for line in chunk:sub(1, complete):gmatch("[^\n]+") do
+        local lines = vim.split(chunk:sub(1, complete), "\n", { trimempty = true })
+        for _, line in ipairs(lines) do
             if line:find('"type":"ai-title"', 1, true) then
                 local rec = decode(line)
                 entry.title = rec and rec.aiTitle or entry.title
             end
         end
+        entry.context = context_size(lines) or entry.context
+        track_tasks(entry.tasks, path, lines)
     end
-    return entry.title
+    return entry
+end
+
+-- Names of the background tasks a session is running, oldest first
+local function running_tasks(s, tasks)
+    -- Tasks die with the process that started them, without a record of it
+    local since = os.date("!%Y-%m-%dT%H:%M:%S", math.floor((s.startedAt or 0) / 1000))
+    local running = vim.tbl_filter(function(task)
+        return task.started >= since
+    end, vim.tbl_values(tasks or {}))
+    table.sort(running, function(a, b)
+        return a.started < b.started
+    end)
+    return vim.tbl_map(function(task)
+        return task.name
+    end, running)
 end
 
 local function scan()
@@ -139,7 +247,9 @@ local function scan()
     for _, path in ipairs(vim.fn.glob(CLAUDE_DIR .. "/sessions/*.json", false, true)) do
         local s = decode(read_file(path) or "")
         if s and s.sessionId and pid_alive(s.pid) then
-            s.ai_title = ai_title(s)
+            local info = live_details(s)
+            s.ai_title, s.context = info.title, info.context
+            s.tasks = running_tasks(s, info.tasks)
             table.insert(sessions, s)
         end
     end
@@ -156,6 +266,9 @@ local function scan()
                 local mtime = stat and stat.mtime.sec or 0
                 local meta = decode(read_file(jsonl:gsub("%.jsonl$", ".meta.json")) or "") or {}
                 local st = subagent_state(jsonl, mtime)
+                if st == "running" then
+                    table.insert(s.tasks, meta.description or prompt_label(jsonl) or "subagent")
+                end
                 if st == "running" or now - mtime < SHOW_DONE_SECS then
                     table.insert(subagents, {
                         id = jsonl:match("agent%-(%w+)%.jsonl$"),
@@ -173,6 +286,12 @@ local function scan()
     table.sort(subagents, function(a, b)
         return a.mtime > b.mtime
     end)
+    -- Claude Code calls a session idle once its turn ends, even with work still going in the background
+    for _, s in ipairs(sessions) do
+        if s.status == "idle" and #s.tasks > 0 then
+            s.status = "running"
+        end
+    end
     return sessions, subagents
 end
 
@@ -187,8 +306,8 @@ local function closed_details(path, mtime)
     if cached and cached.mtime == mtime then
         return cached
     end
-    local info = { mtime = mtime }
     local lines = tail_lines(path, 524288)
+    local info = { mtime = mtime, context = context_size(lines) }
     for i = #lines, 1, -1 do
         if not info.title and lines[i]:find('"type":"ai-title"', 1, true) then
             local rec = decode(lines[i])
@@ -262,7 +381,7 @@ local function refresh_closed(force)
         if id and not live[id] and not resumed[id] and now - mtime < CLOSED_SECS then
             local info = closed_details(path, mtime)
             if info.title then
-                table.insert(closed, { sessionId = id, path = path, cwd = info.cwd, title = info.title, last_prompt = info.last_prompt or nil, mtime = mtime })
+                table.insert(closed, { sessionId = id, path = path, cwd = info.cwd, title = info.title, last_prompt = info.last_prompt or nil, context = info.context, mtime = mtime })
             end
         end
     end
@@ -276,15 +395,24 @@ local function notify_changes(sessions, subagents)
     if state.first_scan then
         return
     end
+    for _, j in ipairs(state.jobs) do
+        if state.seen["j:" .. j.id] == "running" and j.state ~= "running" then
+            local level = j.state == "done" and vim.log.levels.INFO or vim.log.levels.WARN
+            vim.notify(("%s %s: %s"):format(j.runner, j.state, j.title), level, { title = "Agents" })
+            state.unseen["j:" .. j.id] = os.time()
+        end
+    end
     for _, s in ipairs(sessions) do
         local key = "s:" .. s.sessionId
         if s.status == "waiting" and state.seen[key] ~= "waiting" then
             vim.notify(("%s is waiting: %s"):format(label(s), s.waitingFor or "input"), vim.log.levels.WARN, { title = "Agents" })
         end
-        if s.status == "idle" and state.seen[key] == "busy" then
-            vim.notify(("%s finished"):format(label(s)), vim.log.levels.INFO, { title = "Agents" })
+        local turn_over = s.status == "idle" or s.status == "running"
+        if turn_over and state.seen[key] == "busy" then
+            local still = s.tasks[1] and (", still running: " .. s.tasks[1]) or ""
+            vim.notify(("%s finished%s"):format(label(s), still), vim.log.levels.INFO, { title = "Agents" })
             state.unseen[key] = os.time()
-        elseif s.status ~= "idle" then
+        elseif not turn_over then
             state.unseen[key] = nil
         end
     end
@@ -306,6 +434,9 @@ local function remember(sessions, subagents)
     for _, a in ipairs(subagents) do
         state.seen["a:" .. a.id] = a.state
     end
+    for _, j in ipairs(state.jobs) do
+        state.seen["j:" .. j.id] = j.state
+    end
 end
 
 local function counts()
@@ -322,6 +453,11 @@ local function counts()
             c.running = c.running + 1
         end
     end
+    for _, j in ipairs(state.jobs) do
+        if j.state == "running" then
+            c.running = c.running + 1
+        end
+    end
     return c
 end
 
@@ -335,7 +471,7 @@ local function ago(t)
     return math.floor(d / 3600) .. "h"
 end
 
-local ICON = { busy = "●", idle = "○", waiting = "!", running = "▶", done = "✓", stale = "?", closed = "·" }
+local ICON = { busy = "●", idle = "○", waiting = "!", running = "▶", done = "✓", failed = "✗", stale = "?", closed = "·" }
 
 local NS = vim.api.nvim_create_namespace("agent_feed")
 
@@ -351,6 +487,7 @@ local HL = {
     AgentFeedWaiting = "DiagnosticError",
     AgentFeedRunning = "DiagnosticInfo",
     AgentFeedDone = "DiagnosticOk",
+    AgentFeedFailed = "DiagnosticError",
     AgentFeedStale = "DiagnosticHint",
     AgentFeedNew = "DiagnosticOk",
     AgentFeedNewLine = "DiffAdd",
@@ -369,6 +506,7 @@ local STATE_HL = {
     waiting = "AgentFeedWaiting",
     running = "AgentFeedRunning",
     done = "AgentFeedDone",
+    failed = "AgentFeedFailed",
     stale = "AgentFeedStale",
 }
 
@@ -390,7 +528,18 @@ local function row_key(m)
     if not m then
         return nil
     end
-    return (m.session and "s:" .. m.session.sessionId) or (m.agent and "a:" .. m.agent.id) or (m.closed and "c:" .. m.closed.sessionId)
+    return (m.session and "s:" .. m.session.sessionId) or (m.agent and "a:" .. m.agent.id)
+        or (m.job and "j:" .. m.job.id)
+        or (m.closed and "c:" .. m.closed.sessionId)
+end
+
+local function duration(seconds)
+    if seconds < 60 then
+        return seconds .. "s"
+    elseif seconds < 3600 then
+        return math.floor(seconds / 60) .. "m"
+    end
+    return ("%dh%02dm"):format(math.floor(seconds / 3600), math.floor(seconds % 3600 / 60))
 end
 
 local CLOSED_LABEL_WIDTH = 60
@@ -446,12 +595,17 @@ local function render()
             { " " },
             { pad(s.status or "?", 7), hl },
             { " " },
+            { ("%5s"):format(s.context or ""), "AgentFeedDim" },
+            { " " },
             { pad(s.kind == "bg" and "bg" or s.entrypoint == "cli" and "tmux" or h and "hydra" or "nvim", 5), "AgentFeedDim" },
             { " " },
             { vim.fn.fnamemodify(s.cwd or "", ":~"), "AgentFeedDim" },
         }
         if s.status == "waiting" then
             table.insert(segs, { "  ← " .. (s.waitingFor or "input"), "AgentFeedWaiting" })
+        elseif s.status == "running" then
+            local more = #s.tasks > 1 and (" +%d more"):format(#s.tasks - 1) or ""
+            table.insert(segs, { "  ▶ " .. fit(s.tasks[1], 60) .. more, "AgentFeedRunning" })
         end
         add(segs, { session = s }, new and "AgentFeedNewLine" or nil)
     end
@@ -478,6 +632,29 @@ local function render()
         }, { agent = a }, new and "AgentFeedNewLine" or nil)
     end
 
+    if #state.jobs > 0 then
+        add({})
+        add({ { "Jobs", "AgentFeedHeader" } })
+    end
+    for _, j in ipairs(state.jobs) do
+        local hl = STATE_HL[j.state]
+        local new = state.unseen["j:" .. j.id] ~= nil
+        local by = j.model and ("%s · %s"):format(j.runner, j.model) or j.runner
+        add({
+            { new and "✦ " or "  ", "AgentFeedNew" },
+            { ICON[j.state], hl },
+            { " " },
+            { pad(j.state, 7), hl },
+            { " " },
+            { ("%5s"):format(duration(j.seconds)), "AgentFeedDim" },
+            { "  " },
+            { j.title, "AgentFeedDesc" },
+            { j.state == "failed" and ("  exit %s"):format(j.exit_code) or "", "AgentFeedFailed" },
+            { "  " },
+            { ("[%s · %s]"):format(by, vim.fn.fnamemodify(j.cwd, ":t")), "AgentFeedDim" },
+        }, { job = j }, new and "AgentFeedNewLine" or nil)
+    end
+
     add({})
     add({ { "Recently closed", "AgentFeedHeader" }, { "  <CR> resume in a chat here · t in tmux", "AgentFeedHint" } })
     if #state.closed == 0 then
@@ -494,6 +671,8 @@ local function render()
             { name, "AgentFeedDesc" },
             { prompt, "AgentFeedDim" },
             { string.rep(" ", CLOSED_LABEL_WIDTH - vim.fn.strdisplaywidth(name .. prompt)) },
+            { " " },
+            { ("%5s"):format(c.context or ""), "AgentFeedDim" },
             { " " },
             { pad(hydra.by_upstream[c.sessionId] and "hydra" or "", 5), "AgentFeedDim" },
             { " " },
@@ -553,6 +732,7 @@ local function poll()
 end
 
 apply = function(sessions, subagents)
+    state.jobs = jobs.scan(vim.fn.expand(config.options.jobs_dir), SHOW_DONE_SECS)
     reconcile_waiting(sessions)
     notify_changes(sessions, subagents)
     remember(sessions, subagents)
@@ -568,6 +748,9 @@ apply = function(sessions, subagents)
     end
     for _, a in ipairs(subagents) do
         listed[a.id] = true
+    end
+    for _, j in ipairs(state.jobs) do
+        listed["j:" .. j.id] = true
     end
     for id, at in pairs(state.unseen) do
         if not listed[id] or os.time() - at > NEW_SECS then
@@ -604,8 +787,20 @@ local function recent_activity(path, max_messages)
     return #messages > 0 and table.concat(messages, "\n\n---\n\n") or "(no assistant output yet)"
 end
 
+-- Runners that drive Claude Code log its stream-json, which reads like a transcript; other logs are shown as they are.
+local function job_output(job)
+    if not job.log then
+        return "(this job has no log)"
+    end
+    if job.log:match("%.jsonl$") then
+        return recent_activity(job.log, 5)
+    end
+    local lines = tail_lines(job.log, 16384)
+    return #lines > 0 and table.concat(vim.list_slice(lines, math.max(1, #lines - 40)), "\n") or "(no output yet)"
+end
+
 local function acknowledge(m)
-    local key = m and ((m.agent and m.agent.id) or (m.session and "s:" .. m.session.sessionId))
+    local key = m and ((m.agent and m.agent.id) or (m.job and "j:" .. m.job.id) or (m.session and "s:" .. m.session.sessionId))
     if key and state.unseen[key] then
         state.unseen[key] = nil
         render()
@@ -632,11 +827,14 @@ local function preview()
         path, title = m.closed.path, m.closed.title
     end
     acknowledge(m)
-    if not path then
-        vim.notify("Nothing to preview on this line; move to a session or subagent row", vim.log.levels.INFO, { title = "Agents" })
+    local output = m and m.job and job_output(m.job)
+    if output then
+        title = m.job.title
+    elseif not path then
+        vim.notify("Nothing to preview on this line; move to a session, subagent or job row", vim.log.levels.INFO, { title = "Agents" })
         return
     end
-    local text = vim.split(recent_activity(path, 5), "\n")
+    local text = vim.split(output or recent_activity(path, 5), "\n")
     local buf = vim.api.nvim_create_buf(false, true)
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, text)
     vim.bo[buf].filetype = "markdown"
@@ -1074,7 +1272,8 @@ function M.open_in_chat(target)
         local loaded = in_chat_win(function()
             return conn:load_session(target.session_id, {
                 on_session_update = function(update, opts)
-                    table.insert(updates, { update = update, session_id = opts and opts.session_id })
+                    -- restore_session reads the update's own fields before codecompanion #3523, and .update since
+                    table.insert(updates, vim.tbl_extend("force", update, { update = update, session_id = opts and opts.session_id }))
                 end,
             })
         end)
@@ -1127,6 +1326,9 @@ local function jump()
     local m = panel.lines_meta[vim.api.nvim_win_get_cursor(0)[1]]
     if m and m.closed then
         return resume_in_chat(m.closed)
+    end
+    if m and m.job then
+        return preview()
     end
     local s = m and (m.session or (m.agent and m.agent.session))
     if not s then
@@ -1209,7 +1411,7 @@ local function kill_session()
     end
     local name = label(s)
     local warnings = {}
-    if s.status == "busy" then
+    if s.status == "busy" or s.status == "running" then
         table.insert(warnings, "it is still working")
     end
     if (h.attachedClients or 0) > 0 then
@@ -1230,11 +1432,11 @@ function M.resume_picker()
         for _, s in ipairs(state.sessions) do
             local h = hydra.by_upstream[s.sessionId]
             if h and (h.attachedClients or 0) == 0 then
-                table.insert(items, { id = s.sessionId, title = title(s) or h.title or s.sessionId, cwd = s.cwd, when = "live", tag = "hydra" })
+                table.insert(items, { id = s.sessionId, title = title(s) or h.title or s.sessionId, cwd = s.cwd, context = s.context, when = "live", tag = "hydra" })
             end
         end
         for _, c in ipairs(state.closed) do
-            table.insert(items, { id = c.sessionId, title = c.title, cwd = c.cwd, when = ago(c.mtime), tag = hydra.by_upstream[c.sessionId] and "hydra" or "", closed = c })
+            table.insert(items, { id = c.sessionId, title = c.title, cwd = c.cwd, context = c.context, when = ago(c.mtime), tag = hydra.by_upstream[c.sessionId] and "hydra" or "", closed = c })
         end
         if #items == 0 then
             return vim.notify("Nothing to resume", vim.log.levels.INFO, { title = "Agents" })
@@ -1243,7 +1445,7 @@ function M.resume_picker()
             prompt = "Resume session",
             format_item = function(it)
                 local text = it.closed and table.concat({ closed_label(it.closed, 60) }) or fit(it.title, 60)
-                return ("%-5s %s %-5s %s"):format(it.when, pad(text, 60), it.tag, vim.fn.fnamemodify(it.cwd or "", ":~"))
+                return ("%-5s %s %5s %-5s %s"):format(it.when, pad(text, 60), it.context or "", it.tag, vim.fn.fnamemodify(it.cwd or "", ":~"))
             end,
         }, function(it)
             if not it then
@@ -1261,7 +1463,7 @@ local help
 
 local function panel_keys()
     return {
-        { "<CR>", "Jump to the session (a subagent jumps to its parent); open a closed or unattached one in a chat here", jump },
+        { "<CR>", "Jump to the session (a subagent jumps to its parent, a job shows its output); open a closed or unattached one in a chat here", jump },
         { "t", "Open a closed or hydra session in a new tmux window", open_in_tmux },
         { "x", "Kill a hydra session (stops its agent; still resumable)", kill_session },
         { "K", "Preview recent output", preview },
@@ -1296,7 +1498,8 @@ help = function()
         "Icons",
         "",
         "  ● busy   ○ idle   ! waiting for you   · closed",
-        "  ▶ subagent running   ✓ done   ? stale (no output for 15m)",
+        "  ▶ running (a session's turn is over, but its background task isn't)   ✓ done   ✗ failed",
+        "  ? stale (a subagent quiet for 15m, or a job whose process is gone)",
         "  ✦ finished, not yet viewed (also counted in the statusline)",
         "  ▸ the session your cursor is in (the chat in the active tmux pane, or the last chat window here)",
     })
