@@ -4,13 +4,17 @@
 usage: acp-async-tasks AGENT [ARG...]      e.g. acp-async-tasks claude-agent-acp
 
 hydra-acp starts agents with empty client capabilities, so claude-agent-acp never says when a background
-job starts or ends. This adds that one capability to the initialize request and passes everything else
-through untouched. The agent writes straight to our stdout.
+job starts or ends. This adds that one capability to the initialize request.
+
+The capability also makes the agent report compactions in JetBrains' format, which hydra doesn't know: it
+never sees an idle compaction end, and holds every later prompt until someone cancels. So compaction reports
+get the standard fields back. Everything else passes through untouched.
 """
 import json
 import signal
 import subprocess
 import sys
+import threading
 
 CAPABILITY = "asyncTasks"
 
@@ -32,14 +36,43 @@ def with_capability(line):
     return json.dumps(message, separators=(",", ":")).encode() + b"\n"
 
 
+def with_compaction_fields(line):
+    if b'"contextCompaction"' not in line:
+        return line
+    try:
+        message = json.loads(line)
+        update = message["params"]["update"]
+        facts = dict(update["_meta"]["jetbrains"]["air"]["contextCompaction"])
+    except (ValueError, KeyError, TypeError):
+        return line  # Only mentions the word, e.g. in a chat message.
+    if update.get("sessionUpdate") not in ("tool_call", "tool_call_update"):
+        return line
+    facts.pop("version", None)
+    update["_meta"].setdefault("claudeCode", {})["toolName"] = "compact"
+    if facts:
+        update.setdefault("rawOutput", facts)
+    return json.dumps(message, separators=(",", ":")).encode() + b"\n"
+
+
+def forward_output():
+    try:
+        for line in agent.stdout:
+            sys.stdout.buffer.write(with_compaction_fields(line))
+            sys.stdout.buffer.flush()
+    except BrokenPipeError:
+        agent.stdout.close()  # The client has gone; the agent finds out at its next write.
+
+
 if len(sys.argv) < 2:
     sys.exit(__doc__)
 try:
-    agent = subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE)
+    agent = subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 except OSError as error:
     sys.exit(f"acp-async-tasks: {error}")
 for name in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(name, lambda number, _: agent.send_signal(number))
+output = threading.Thread(target=forward_output, daemon=True)
+output.start()
 
 try:
     for line in sys.stdin.buffer:
@@ -49,4 +82,5 @@ try:
 except BrokenPipeError:
     pass  # The agent has exited; its exit code says why.
 code = agent.wait()
+output.join(timeout=5)  # A process the agent left behind can keep the pipe open for good.
 sys.exit(code if code >= 0 else 128 - code)
